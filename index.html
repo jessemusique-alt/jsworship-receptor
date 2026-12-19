@@ -485,30 +485,119 @@ function unb64url(s){
   for(var i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);
   return out;
 }
-function encodeDesc(desc){
-  var json=JSON.stringify({type:desc.type,sdp:desc.sdp});
-  var bytes=new TextEncoder().encode(json);
-  if(window.CompressionStream){
-    var cs=new CompressionStream("gzip");
-    return new Response(new Blob([bytes]).stream().pipeThrough(cs)).arrayBuffer()
-      .then(function(buf){return "JSW1."+b64url(new Uint8Array(buf));})
-      .catch(function(){return "JSW0."+b64url(bytes);});
+/* Formato combinado com o JSWORSHIP do tablet (WebRtcSignaling):
+   "JSW1." + base64url(deflate puro do JSON {"v":1,"kind":"offer"|"answer",
+   "sdp":"..."}). NÃO é gzip e o campo é "kind", não "type" — foi essa
+   divergência que fazia o QR lido cair em "código não reconhecido" e a
+   resposta daqui ser recusada pelo tablet. */
+function compactSdp(sdp){
+  /* Mesmo enxugamento que o tablet faz na oferta: fora extmap/feedback/
+     ssrc/msid e candidatos que não sejam host UDP IPv4 (rede local).
+     QR menor e mais fácil de ler. Sem candidato IPv4, mantém o original. */
+  var lines=sdp.split(/\r\n|\n/), kept=[], candidates=[];
+  lines.forEach(function(line){
+    if(!line) return;
+    if(line.indexOf("a=candidate:")===0){
+      var p=line.trim().split(/\s+/);
+      if(p.length>=8&&p[2].toLowerCase()==="udp"&&p[4].indexOf(":")<0){
+        for(var i=0;i+1<p.length;i++)
+          if(p[i]==="typ"&&p[i+1]==="host"){candidates.push(line);break;}
+      }
+      return;
+    }
+    if(/^a=(extmap:|rtcp-fb:|ssrc:|ssrc-group:|msid:|msid-semantic:|rid:|simulcast:|imageattr:|goog-)/.test(line)) return;
+    kept.push(line);
+  });
+  if(!candidates.length) return sdp;
+  candidates=candidates.slice(0,4);
+  var out=[], written=false;
+  kept.forEach(function(line){
+    if(line.indexOf("a=end-of-candidates")===0){
+      candidates.forEach(function(c){out.push(c);}); written=true;
+    }
+    out.push(line);
+  });
+  if(!written) candidates.forEach(function(c){out.push(c);});
+  return out.join("\r\n")+"\r\n";
+}
+function deflateStored(bytes){
+  /* Deflate puro sem compressão (blocos "stored"): válido p/ o Inflater
+     do tablet quando o Safari não oferece CompressionStream deflate-raw. */
+  var blocks=Math.max(1,Math.ceil(bytes.length/65535));
+  var out=new Uint8Array(bytes.length+blocks*5), o=0;
+  for(var i=0;i<bytes.length||i===0;i+=65535){
+    var n=Math.min(65535,bytes.length-i), last=(i+n>=bytes.length);
+    out[o++]=last?1:0;
+    out[o++]=n&255; out[o++]=(n>>8)&255;
+    var inv=(~n)&65535;
+    out[o++]=inv&255; out[o++]=(inv>>8)&255;
+    out.set(bytes.subarray(i,i+n),o); o+=n;
+    if(last) break;
   }
-  return Promise.resolve("JSW0."+b64url(bytes));
+  return out;
+}
+function streamThrough(stream,bytes){
+  return new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer()
+    .then(function(buf){return new Uint8Array(buf);});
+}
+function deflateRaw(bytes){
+  if(window.CompressionStream){
+    try{
+      return streamThrough(new CompressionStream("deflate-raw"),bytes)
+        .catch(function(){return deflateStored(bytes);});
+    }catch(e){ /* deflate-raw não suportado neste Safari */ }
+    try{
+      /* "deflate" do navegador é zlib: tira o cabeçalho de 2 bytes e o
+         Adler-32 final de 4 e sobra o deflate puro que o tablet espera. */
+      return streamThrough(new CompressionStream("deflate"),bytes)
+        .then(function(z){return z.subarray(2,z.length-4);})
+        .catch(function(){return deflateStored(bytes);});
+    }catch(e){}
+  }
+  return Promise.resolve(deflateStored(bytes));
+}
+function encodeDesc(desc){
+  var json=JSON.stringify({v:1,kind:desc.type,sdp:compactSdp(desc.sdp)});
+  var bytes=new TextEncoder().encode(json);
+  return deflateRaw(bytes).then(function(packed){
+    return "JSW1."+b64url(packed);
+  });
+}
+function normalizeDesc(obj,fallbackType){
+  if(!obj||typeof obj!=="object") throw new Error("código");
+  var type=obj.type||obj.kind||fallbackType;
+  if(!obj.sdp||typeof obj.sdp!=="string") throw new Error("código");
+  return {type:type,sdp:obj.sdp};
+}
+function inflateTry(bytes,formats){
+  if(!formats.length||!window.DecompressionStream)
+    return Promise.reject(new Error("deflate"));
+  var ds;
+  try{ ds=new DecompressionStream(formats[0]); }
+  catch(e){ return inflateTry(bytes,formats.slice(1)); }
+  return new Response(new Blob([bytes]).stream().pipeThrough(ds)).text()
+    .catch(function(){ return inflateTry(bytes,formats.slice(1)); });
 }
 function decodeDesc(text,fallbackType){
   text=(text||"").trim();
   if(!text) return Promise.reject(new Error("vazio"));
   if(text.indexOf("v=0")===0) return Promise.resolve({type:fallbackType,sdp:text});
-  if(text.charAt(0)==="{"){ try{return Promise.resolve(JSON.parse(text));}catch(e){} }
-  var m=text.match(/JSW([01])\.([A-Za-z0-9\-_]+)/);
+  if(text.charAt(0)==="{"){
+    try{return Promise.resolve(normalizeDesc(JSON.parse(text),fallbackType));}catch(e){}
+  }
+  var m=text.replace(/\s+/g,"").match(/JSW([01])\.([A-Za-z0-9\-_]+)/);
   if(!m) return Promise.reject(new Error("código"));
-  var bytes=unb64url(m[2]);
-  if(m[1]==="0") return Promise.resolve(JSON.parse(new TextDecoder().decode(bytes)));
-  if(!window.DecompressionStream) return Promise.reject(new Error("gzip"));
-  var ds=new DecompressionStream("gzip");
-  return new Response(new Blob([bytes]).stream().pipeThrough(ds)).text()
-    .then(function(t){return JSON.parse(t);});
+  var bytes;
+  try{ bytes=unb64url(m[2]); }catch(e){ return Promise.reject(new Error("código")); }
+  if(m[1]==="0"){
+    try{return Promise.resolve(normalizeDesc(
+      JSON.parse(new TextDecoder().decode(bytes)),fallbackType));}
+    catch(e){return Promise.reject(new Error("código"));}
+  }
+  /* Tablet manda deflate puro; gzip/zlib ficam como reserva p/ códigos
+     gerados por versões antigas desta página. */
+  return inflateTry(bytes,["deflate-raw","gzip","deflate"])
+    .then(function(t){return normalizeDesc(JSON.parse(t),fallbackType);});
 }
 function loadScript(src){
   return new Promise(function(res,rej){
@@ -634,7 +723,7 @@ function waitIce(p){
 $("btnAnswer").addEventListener("click",function(){
   unlockAudio();
   decodeDesc($("offerIn").value,"offer").then(function(desc){
-    if(desc.type!=="offer") throw new Error("tipo");
+    if(desc.type!=="offer") throw new Error("tipo-resposta");
     var p=newPc(); setStatus("Gerando resposta…","wait");
     return p.setRemoteDescription(desc)
       .then(function(){return p.createAnswer();})
@@ -648,8 +737,13 @@ $("btnAnswer").addEventListener("click",function(){
         hint("connHint","Mostre o QR para o tablet ler. O áudio entra sozinho.");
         $("btnDrop").classList.remove("hidden");
       });
-  }).catch(function(){
-    hint("connHint","Código não reconhecido. Leia o QR de novo ou cole o código inteiro.",true);
+  }).catch(function(err){
+    var msg=(err&&err.message==="tipo-resposta")?
+      "Esse código é uma resposta, não a oferta do tablet. No tablet, gere o QR de novo (Enviar áudio › WebRTC) e leia esse.":
+      (err&&err.message==="vazio")?
+      "Nenhum código ainda. Toque em Ler QR e enquadre o código do tablet.":
+      "Código não reconhecido. Gere um QR novo no tablet, leia de novo ou cole o código inteiro.";
+    hint("connHint",msg,true);
   });
 });
 $("btnOffer").addEventListener("click",function(){
@@ -674,11 +768,14 @@ $("btnConnectOffer").addEventListener("click",function(){
   unlockAudio();
   if(!pc){hint("connHint","Gere a oferta primeiro.",true);return;}
   decodeDesc($("answerIn").value,"answer").then(function(desc){
-    if(desc.type!=="answer") throw new Error("tipo");
+    if(desc.type!=="answer") throw new Error("tipo-oferta");
     setStatus("Conectando…","wait");
     return pc.setRemoteDescription(desc);
-  }).catch(function(){
-    hint("connHint","Resposta não reconhecida. Cole o código inteiro do tablet.",true);
+  }).catch(function(err){
+    var msg=(err&&err.message==="tipo-oferta")?
+      "Esse código é a oferta do tablet. Aqui vai a resposta dele — ou use o modo “Ler do tablet”.":
+      "Resposta não reconhecida. Gere de novo no tablet e cole/leia o código inteiro.";
+    hint("connHint",msg,true);
   });
 });
 $("btnDrop").addEventListener("click",function(){
