@@ -245,6 +245,7 @@ var $=function(id){return document.getElementById(id)};
 var preview=$("preview"), statusEl=$("status"), dot=$("dot");
 var camStream=null, facing="environment", torchOn=false;
 var pc=null, remoteStream=null, audioCtx=null, analyser=null, monitorGain=null, recDest=null, srcNode=null;
+var pcmRate=48000, pcmNextTime=0, pcmStarted=false;
 var recorder=null, chunks=[], recStart=0, recTimer=null, recMime="", lastBlob=null, lastUrl=null, lastName="";
 var scanning=false, scanTarget=null, wakeLock=null, pendingScan=null, photoTarget=null;
 
@@ -675,10 +676,60 @@ function copyText(id,btn){
 $("btnCopyAnswer").addEventListener("click",function(){copyText("answerOut",this);});
 $("btnCopyOffer").addEventListener("click",function(){copyText("offerOut",this);});
 
+/* ---------- áudio PCM do canal de dados (v6.0) ---------- */
+function playPcm(data){
+  if(!audioCtx||!analyser) return;
+  var view=new DataView(data);
+  var frames=Math.floor(data.byteLength/4);
+  if(frames<=0) return;
+  var buf=audioCtx.createBuffer(2,frames,pcmRate);
+  var left=buf.getChannelData(0), right=buf.getChannelData(1);
+  for(var i=0;i<frames;i++){
+    left[i]=view.getInt16(i*4,true)/32768;
+    right[i]=view.getInt16(i*4+2,true)/32768;
+  }
+  var src=audioCtx.createBufferSource();
+  src.buffer=buf; src.connect(analyser);
+  var now=audioCtx.currentTime;
+  if(!pcmStarted||pcmNextTime<now+0.02){
+    /* folga inicial p/ rede local nao furar a gravacao */
+    pcmNextTime=now+0.15; pcmStarted=true;
+  }
+  if(pcmNextTime>now+0.6) pcmNextTime=now+0.15; /* nao atrasar */
+  src.start(pcmNextTime);
+  pcmNextTime+=frames/pcmRate;
+}
+
 /* ---------- WebRTC ---------- */
 function newPc(){
   dropPc();
   pc=new RTCPeerConnection({iceServers:[]}); /* só rede local */
+  /* v6.0: o tablet manda a mistura por canal de dados (PCM16
+     estéreo 48 kHz, pacotes de 20 ms), sem captura de
+     microfone no tablet. Aqui o PCM vira áudio agendado no
+     mesmo destino da gravação (analyser -> recDest). */
+  pc.ondatachannel=function(ev){
+    var dc=ev.channel; dc.binaryType="arraybuffer";
+    unlockAudio();
+    dc.onopen=function(){
+      setStatus("Áudio recebido","on"); mark("s3",true);
+      $("btnDrop").classList.remove("hidden");
+      if(camStream) hint("recHint","Pronto: vídeo + áudio do tablet.");
+      keepAwake();
+    };
+    dc.onmessage=function(m){
+      try{
+        if(typeof m.data==="string"){
+          var hello=JSON.parse(m.data);
+          if(hello&&hello.type==="jsw-audio"&&hello.rate)
+            pcmRate=hello.rate;
+          return;
+        }
+        playPcm(m.data);
+      }catch(e){}
+    };
+    dc.onclose=function(){ pcmStarted=false; };
+  };
   pc.ontrack=function(ev){
     remoteStream=ev.streams[0]||new MediaStream([ev.track]);
     unlockAudio();
@@ -705,7 +756,7 @@ function newPc(){
 }
 function dropPc(){
   if(pc){ try{pc.close();}catch(e){} pc=null; }
-  remoteStream=null;
+  remoteStream=null; pcmStarted=false; pcmNextTime=0;
   if(srcNode){try{srcNode.disconnect();}catch(e){} srcNode=null;}
   $("meterbar").style.width="0%";
 }
