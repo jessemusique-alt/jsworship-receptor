@@ -676,7 +676,7 @@ function copyText(id,btn){
 $("btnCopyAnswer").addEventListener("click",function(){copyText("answerOut",this);});
 $("btnCopyOffer").addEventListener("click",function(){copyText("offerOut",this);});
 
-/* ---------- áudio PCM do canal de dados (v6.0) ---------- */
+/* ---------- áudio PCM do canal de dados (reserva v6.0) ---------- */
 function playPcm(data){
   if(!audioCtx||!analyser) return;
   var view=new DataView(data);
@@ -700,7 +700,12 @@ function playPcm(data){
   pcmNextTime+=frames/pcmRate;
 }
 
-/* ---------- WebRTC ---------- */
+/* ---------- WebRTC ----------
+   v6.1: o tablet manda a mistura como trilha de áudio Opus
+   (WebRTC mínimo próprio, sem biblioteca nativa lá); aqui ela
+   entra pelo ontrack no mesmo destino da gravação
+   (analyser -> recDest), com medidor e monitor. O canal de
+   dados PCM da v6.0 fica só como reserva. */
 function newPc(){
   dropPc();
   pc=new RTCPeerConnection({iceServers:[]}); /* só rede local */
