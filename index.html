@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:,">
 <title>JSWORSHIP Receptor iPhone</title>
-<!-- receptor v6.2: SDP mínimo no QR de resposta, Wi-Fi de casa ou Acesso Pessoal, queda com causa/passo -->
+<!-- receptor v6.4: SDP mínimo no QR de resposta, Wi-Fi de casa ou Acesso Pessoal, estados ICE/DTLS visíveis p/ diagnóstico (v6.2) -->
 <script defer src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <style>
@@ -218,6 +218,7 @@
         <div class="row" style="margin-top:10px"><button id="btnPhoto2">📷 Ler QR por foto</button></div>
       </div>
 
+      <p class="hint" id="diagHint"></p>
       <p class="hint" id="connHint">No tablet: JSWORSHIP › ⏺ › Áudio Wi-Fi › Habilitar Áudio Wi-Fi › iPhone (Safari). Tablet e iPhone na mesma Wi-Fi de casa, ou tablet no Acesso Pessoal do iPhone.</p>
       <div class="row" style="margin-top:12px">
         <button id="btnDrop" class="hidden">Desconectar</button>
@@ -722,9 +723,50 @@ function playPcm(data){
    entra pelo ontrack no mesmo destino da gravação
    (analyser -> recDest), com medidor e monitor. O canal de
    dados PCM da v6.0 fica só como reserva. */
+function diagLine(){
+  /* v6.4: estados ICE/DTLS + par selecionado na tela — a
+     foto do iPhone fecha o diagnóstico junto da do tablet
+     (os dois declaravam "não conectou" sem dizer onde). */
+  if(!pc){ hint("diagHint",""); return; }
+  var parts=["ICE "+pc.iceConnectionState,
+    "conexão "+pc.connectionState];
+  try{
+    var tr=pc.getReceivers&&pc.getReceivers()[0]&&
+      pc.getReceivers()[0].transport;
+    if(tr&&tr.dtlsState) parts.push("DTLS "+tr.dtlsState);
+    if(tr&&tr.iceTransport&&tr.iceTransport.state)
+      parts.push("transporte "+tr.iceTransport.state);
+  }catch(e){}
+  hint("diagHint",parts.join(" • "));
+  if(pc.getStats){
+    pc.getStats().then(function(stats){
+      var pair=null,cands={};
+      stats.forEach(function(r){
+        if(r.type==="candidate-pair"&&
+            (r.selected||r.nominated&&r.state==="succeeded"))
+          pair=r;
+        if(r.type==="local-candidate"||
+            r.type==="remote-candidate") cands[r.id]=r;
+      });
+      if(pair&&cands[pair.localCandidateId]&&
+          cands[pair.remoteCandidateId]){
+        var l=cands[pair.localCandidateId],
+            r2=cands[pair.remoteCandidateId];
+        hint("diagHint",parts.join(" • ")+" • par "+
+          (l.address||l.ip||"?")+":"+(l.port||"?")+" ↔ "+
+          (r2.address||r2.ip||"?")+":"+(r2.port||"?")+
+          " ("+pair.state+")");
+      }
+    }).catch(function(){});
+  }
+}
 function newPc(){
   dropPc();
   pc=new RTCPeerConnection({iceServers:[]}); /* só rede local */
+  pc.onicecandidateerror=function(ev){
+    hint("diagHint","ICE erro "+(ev&&ev.errorCode||"")+" "+
+      (ev&&ev.url||""),true);
+  };
   /* v6.0: o tablet manda a mistura por canal de dados (PCM16
      estéreo 48 kHz, pacotes de 20 ms), sem captura de
      microfone no tablet. Aqui o PCM vira áudio agendado no
@@ -766,6 +808,7 @@ function newPc(){
   };
   pc.onconnectionstatechange=function(){
     if(!pc) return;
+    diagLine();
     var s=pc.connectionState;
     if(s==="connecting"){ setStatus("Conectando…","wait");
       hint("connHint","Conectando… se ficar aqui, confira se o tablet leu este QR de resposta (o código aparece no campo embaixo, no tablet)."); }
@@ -778,14 +821,19 @@ function newPc(){
   };
   pc.oniceconnectionstatechange=function(){
     if(!pc) return;
+    diagLine();
     var s=pc.iceConnectionState;
     if(s==="checking") hint("connHint","Procurando o tablet na rede… ele já leu o QR de resposta? Sem ler, não conecta.");
     else if(s==="connected"||s==="completed")
       hint("connHint","Conectado ao tablet — o áudio entra sozinho.");
   };
+  if(window.__diagTimer) clearInterval(window.__diagTimer);
+  window.__diagTimer=setInterval(diagLine,2000);
   return pc;
 }
 function dropPc(){
+  if(window.__diagTimer){clearInterval(window.__diagTimer);
+    window.__diagTimer=null;}
   if(pc){ try{pc.close();}catch(e){} pc=null; }
   remoteStream=null; pcmStarted=false; pcmNextTime=0;
   if(srcNode){try{srcNode.disconnect();}catch(e){} srcNode=null;}
