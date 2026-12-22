@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:,">
 <title>JSWORSHIP Receptor iPhone</title>
-<!-- receptor v6.7: pareamento por código de 4 números com retentativa automática (página recria a conexão e posta resposta nova no mesmo código), espera de candidato ICE, sinalização cifrada via ntfy, áudio direto na rede local, QR/JSW1. de reserva, estados ICE/DTLS visíveis -->
+<!-- receptor v6.8: pareamento por código de 4 números econômico (o canal público limita por IP e os dois aparelhos compartilham o IP da Wi-Fi: polling dos dois lados estourava o limite e virava 429 nos dois, chamado de sem internet) — busca esparsa, dois servidores de reserva, erro honesto separando canal limitado de rede, retentativa automática, espera de candidato ICE, sinalização cifrada via ntfy, áudio direto na rede local, QR/JSW1. de reserva, estados ICE/DTLS visíveis -->
 <script defer src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <style>
@@ -969,9 +969,20 @@ function pairDecrypt(code,payload){
       code:parts.slice(2).join("|")};
   });
 }
-function pairFetchOffer(topic,code){
-  return fetch("https://ntfy.sh/"+topic+"/json?poll=1&since=10m")
-    .then(function(r){ if(!r.ok) throw new Error("http"); return r.text(); })
+/* v6.8: dois servidores públicos do mesmo canal; o
+   oficial limita por IP e tablet + iPhone na mesma
+   Wi-Fi compartilham o IP. Busca esparsa (a oferta já
+   fica guardada no servidor) e erro honesto: 429 é
+   "canal limitado", não "sem internet". */
+var PAIR_BASES=["https://ntfy.sh/","https://ntfy.envs.net/"];
+function pairFetchOfferOne(base,topic,code){
+  return fetch(base+topic+"/json?poll=1&since=30m",
+      {cache:"no-store"})
+    .then(function(r){
+      if(r.status===429) throw new Error("limitado");
+      if(!r.ok) throw new Error("http");
+      return r.text();
+    })
     .then(function(text){
       var lines=text.split("\n").filter(function(l){return l.trim();});
       var chain=Promise.resolve(null);
@@ -981,7 +992,7 @@ function pairFetchOffer(topic,code){
           try{ msg=JSON.parse(line).message; }catch(e){ return best; }
           if(!msg) return best;
           return pairDecrypt(code,msg).then(function(offer){
-            if(Math.abs(Date.now()/1000-offer.ts)>3600) return best; /* relógios podem divergir; sessão protege */
+            if(Math.abs(Date.now()/1000-offer.ts)>3600) return best;
             if(!best||offer.ts>=best.ts) return offer;
             return best;
           }).catch(function(){ return best; });
@@ -989,6 +1000,45 @@ function pairFetchOffer(topic,code){
       });
       return chain;
     });
+}
+function pairFetchOffer(topic,code){
+  var jobs=PAIR_BASES.map(function(base){
+    return pairFetchOfferOne(base,topic,code)
+      .then(function(offer){return {offer:offer};})
+      .catch(function(err){return {error:err};});
+  });
+  return Promise.all(jobs).then(function(results){
+    var best=null,limited=0,failed=0;
+    results.forEach(function(r){
+      if(r.offer&&(!best||r.offer.ts>=best.ts)) best=r.offer;
+      else if(r.error&&r.error.message==="limitado") limited++;
+      else if(r.error) failed++;
+    });
+    if(best) return best;
+    if(limited===results.length) throw new Error("limitado");
+    if(failed===results.length) throw new Error("rede");
+    return null; /* canal respondeu, oferta ainda não */
+  });
+}
+function pairPostAnswer(topic,payload){
+  var jobs=PAIR_BASES.map(function(base){
+    return fetch(base+topic,{method:"POST",body:payload,
+        cache:"no-store"})
+      .then(function(r){
+        if(r.status===429) throw new Error("limitado");
+        if(!r.ok) throw new Error("http");
+        return true;
+      })
+      .catch(function(err){ return err; });
+  });
+  return Promise.all(jobs).then(function(results){
+    var limited=0;
+    for(var i=0;i<results.length;i++){
+      if(results[i]===true) return;
+      if(results[i]&&results[i].message==="limitado") limited++;
+    }
+    throw new Error(limited===results.length?"limitado":"rede");
+  });
 }
 /* v6.7: pareamento com retentativa automática. Se a
    conexão cair ou ficar "conectando" por 25 s, a página
@@ -1018,12 +1068,15 @@ function startPairing(code,attemptNo){
       return pairFetchOffer(topics.offer,code).then(function(offer){
         if(offer) return {topics:topics,offer:offer};
         if(Date.now()>deadline) throw new Error("nao-achou");
-        return new Promise(function(res){setTimeout(res,2000);})
+        /* v6.8: busca esparsa — polling rápido estoura
+           o limite por IP do canal (429 nos dois). */
+        return new Promise(function(res){setTimeout(res,10000);})
           .then(attempt);
       }).catch(function(err){
-        if(err&&err.message==="nao-achou") throw err;
-        if(Date.now()>deadline) throw new Error("nao-achou");
-        return new Promise(function(res){setTimeout(res,2000);})
+        if(err&&(err.message==="nao-achou"||
+            err.message==="limitado")) throw err;
+        if(Date.now()>deadline) throw new Error("rede");
+        return new Promise(function(res){setTimeout(res,10000);})
           .then(attempt);
       });
     }
@@ -1042,10 +1095,7 @@ function startPairing(code,attemptNo){
           return pairEncrypt(code,found.offer.session,answerCode);
         })
         .then(function(payload){
-          return fetch("https://ntfy.sh/"+found.topics.answer,
-            {method:"POST",body:payload}).then(function(r){
-              if(!r.ok) throw new Error("http-resposta");
-            });
+          return pairPostAnswer(found.topics.answer,payload);
         })
         .then(function(){
           hint("pairHint","Código certo — conectando ao tablet…");
@@ -1062,9 +1112,11 @@ function startPairing(code,attemptNo){
         });
     });
   }).catch(function(err){
-    var msg=(err&&err.message==="nao-achou")?
-      "Não achei o tablet com esse código. Confira os números, se o Áudio Wi-Fi está habilitado no modo iPhone (Safari) e se os dois têm internet p/ parear — ou use o QR de reserva abaixo.":
-      "Não deu para parear agora. Confira a internet dos dois e tente de novo — ou use o QR de reserva abaixo.";
+    var msg=(err&&err.message==="limitado")?
+      "Canal do código limitado agora (muitas tentativas seguidas). Aguarde 1 minuto e tente de novo — ou use o QR de reserva abaixo, que não precisa de internet.":
+      (err&&err.message==="nao-achou")?
+      "Não achei o tablet com esse código. Confira os números e se o Áudio Wi-Fi está habilitado no modo iPhone (Safari) no tablet (se ele mostra um código novo, digite o novo) — ou use o QR de reserva abaixo.":
+      "Não deu para alcançar o canal do código agora. Confira a internet dos dois e tente de novo — ou use o QR de reserva abaixo, que não precisa de internet.";
     hint("pairHint",msg,true);
     setStatus("Desconectado","");
     pairState=null;
