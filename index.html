@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:,">
 <title>JSWORSHIP Receptor iPhone</title>
+<!-- receptor v6.2: SDP mínimo no QR de resposta, Wi-Fi de casa ou Acesso Pessoal, queda com causa/passo -->
 <script defer src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <style>
@@ -119,7 +120,7 @@
     </div>
 
     <div class="steps">
-      <div class="step" id="s1"><b>1</b>Acesso Pessoal ligado</div>
+      <div class="step" id="s1"><b>1</b>Mesma Wi-Fi ou Acesso Pessoal</div>
       <div class="step" id="s2"><b>2</b>Abrir a câmera</div>
       <div class="step" id="s3"><b>3</b>Conectar o código</div>
       <div class="step" id="s4"><b>4</b>Filmar</div>
@@ -217,7 +218,7 @@
         <div class="row" style="margin-top:10px"><button id="btnPhoto2">📷 Ler QR por foto</button></div>
       </div>
 
-      <p class="hint" id="connHint">No tablet: JSWORSHIP › ⏺ › Áudio Wi-Fi › Habilitar Áudio Wi-Fi › iPhone (Safari). Tablet conectado no Acesso Pessoal do iPhone.</p>
+      <p class="hint" id="connHint">No tablet: JSWORSHIP › ⏺ › Áudio Wi-Fi › Habilitar Áudio Wi-Fi › iPhone (Safari). Tablet e iPhone na mesma Wi-Fi de casa, ou tablet no Acesso Pessoal do iPhone.</p>
       <div class="row" style="margin-top:12px">
         <button id="btnDrop" class="hidden">Desconectar</button>
       </div>
@@ -226,7 +227,7 @@
     <div class="card">
       <h2>Como <span>usar</span></h2>
       <p class="hint" style="margin-top:0">
-        1. Ligue o Acesso Pessoal do iPhone e conecte o tablet nele.<br>
+        1. Deixe tablet e iPhone na mesma Wi-Fi de casa (ou ligue o Acesso Pessoal e conecte o tablet nele).<br>
         2. Abra esta página direto no Safari (segure o dedo no link › Abrir no Safari — dentro de outro app a câmera fica bloqueada mesmo com permissão), toque em Abrir câmera e permita o acesso.<br>
         3. Toque em Ler QR e enquadre o código do tablet inteiro no quadro (se não ler, use Ler QR por foto ou cole o código) e mostre a resposta.<br>
         4. Aperte Gravar e toque no tablet.<br>
@@ -492,34 +493,49 @@ function unb64url(s){
    divergência que fazia o QR lido cair em "código não reconhecido" e a
    resposta daqui ser recusada pelo tablet. */
 function compactSdp(sdp){
-  /* Mesmo enxugamento que o tablet faz na oferta: fora extmap/feedback/
-     ssrc/msid e candidatos que não sejam host UDP IPv4 (rede local).
-     QR menor e mais fácil de ler. Sem candidato IPv4, mantém o original. */
-  var lines=sdp.split(/\r\n|\n/), kept=[], candidates=[];
+  /* v6.2: SDP mínimo — só o que o tablet usa (ufrag/pwd,
+     fingerprint, setup, opus, candidatos host). A resposta
+     cheia do Safari gerava um QR denso demais e o tablet
+     capturava na tela mas não lia/aplicava; o iPhone então
+     declarava "conexão caiu" esperando a nomeação ICE.
+     Sem opus/candidato, mantém o enxugamento antigo. */
+  var lines=sdp.split(/\r\n|\n/), opusPt=null, kept=[], candidates=[];
+  lines.forEach(function(line){
+    var m=line.match(/^a=rtpmap:(\d+) opus\/48000/i);
+    if(m) opusPt=m[1];
+  });
   lines.forEach(function(line){
     if(!line) return;
     if(line.indexOf("a=candidate:")===0){
       var p=line.trim().split(/\s+/);
       if(p.length>=8&&p[2].toLowerCase()==="udp"&&p[4].indexOf(":")<0){
         for(var i=0;i+1<p.length;i++)
-          if(p[i]==="typ"&&p[i+1]==="host"){candidates.push(line);break;}
+          if(p[i]==="typ"&&p[i+1]==="host"){
+            candidates.push(p.slice(0,8).join(" "));
+            break;
+          }
       }
       return;
     }
-    if(/^a=(extmap:|rtcp-fb:|ssrc:|ssrc-group:|msid:|msid-semantic:|rid:|simulcast:|imageattr:|goog-)/.test(line)) return;
-    kept.push(line);
-  });
-  if(!candidates.length) return sdp;
-  candidates=candidates.slice(0,4);
-  var out=[], written=false;
-  kept.forEach(function(line){
-    if(line.indexOf("a=end-of-candidates")===0){
-      candidates.forEach(function(c){out.push(c);}); written=true;
+    if(/^(v=|o=|s=|t=|a=group:BUNDLE)/.test(line)){kept.push(line);return;}
+    if(line.indexOf("m=audio")===0){
+      if(opusPt){
+        var mp=line.trim().split(/\s+/);
+        kept.push(mp.slice(0,3).join(" ")+" "+opusPt);
+      } else kept.push(line);
+      return;
     }
-    out.push(line);
+    if(line.indexOf("c=IN")===0){kept.push(line);return;}
+    if(/^a=(ice-ufrag:|ice-pwd:|fingerprint:|setup:|mid:|rtcp-mux|sendonly|recvonly|sendrecv|inactive)/.test(line)){kept.push(line);return;}
+    if(opusPt&&line.indexOf("a=rtpmap:"+opusPt+" ")===0){kept.push(line);return;}
+    if(opusPt&&line.indexOf("a=fmtp:"+opusPt+" ")===0){
+      kept.push("a=fmtp:"+opusPt+" minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1");
+      return;
+    }
   });
-  if(!written) candidates.forEach(function(c){out.push(c);});
-  return out.join("\r\n")+"\r\n";
+  if(!opusPt||!candidates.length) return sdp;
+  candidates=candidates.slice(0,2);
+  return kept.concat(candidates).concat(["a=end-of-candidates"]).join("\r\n")+"\r\n";
 }
 function deflateStored(bytes){
   /* Deflate puro sem compressão (blocos "stored"): válido p/ o Inflater
@@ -751,11 +767,21 @@ function newPc(){
   pc.onconnectionstatechange=function(){
     if(!pc) return;
     var s=pc.connectionState;
-    if(s==="connecting") setStatus("Conectando…","wait");
+    if(s==="connecting"){ setStatus("Conectando…","wait");
+      hint("connHint","Conectando… se ficar aqui, confira se o tablet leu este QR de resposta (o código aparece no campo embaixo, no tablet)."); }
     else if(s==="connected"&&!remoteStream) setStatus("Conectado","on");
-    else if(s==="disconnected"||s==="failed"){ setStatus("Conexão caiu","wait");
-      hint("connHint","Conexão caiu. Confira o Acesso Pessoal e conecte de novo.",true); }
+    else if(s==="disconnected"){ setStatus("Conexão instável…","wait");
+      hint("connHint","Conexão instável, aguardando voltar… mantenha os dois na mesma Wi-Fi de casa (ou no Acesso Pessoal) e a página aberta."); }
+    else if(s==="failed"){ setStatus("Conexão caiu","wait");
+      hint("connHint","Não conectou. Confira: 1) tablet e iPhone na mesma Wi-Fi de casa (ou tablet no Acesso Pessoal); 2) o tablet leu o QR de resposta desta página; 3) gere um código novo nos dois e troque os QR de novo.",true); }
     else if(s==="closed") setStatus("Desconectado","");
+  };
+  pc.oniceconnectionstatechange=function(){
+    if(!pc) return;
+    var s=pc.iceConnectionState;
+    if(s==="checking") hint("connHint","Procurando o tablet na rede… ele já leu o QR de resposta? Sem ler, não conecta.");
+    else if(s==="connected"||s==="completed")
+      hint("connHint","Conectado ao tablet — o áudio entra sozinho.");
   };
   return pc;
 }
@@ -789,8 +815,8 @@ $("btnAnswer").addEventListener("click",function(){
       .then(function(code){
         $("answerOut").value=code;
         showQr("answerQr","answerQrBox",code);
-        setStatus("Aguardando tablet…","wait");
-        hint("connHint","Mostre o QR para o tablet ler. O áudio entra sozinho.");
+        setStatus("Aguardando tablet ler o QR…","wait");
+        hint("connHint","Mostre este QR para o tablet ler em \u201cLer resposta (QR)\u201d. Só conecta depois que ele ler — o código aparece no campo embaixo, no tablet.");
         $("btnDrop").classList.remove("hidden");
       });
   }).catch(function(err){
