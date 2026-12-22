@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:,">
 <title>JSWORSHIP Receptor iPhone</title>
-<!-- receptor v6.4: SDP mínimo no QR de resposta, Wi-Fi de casa ou Acesso Pessoal, estados ICE/DTLS visíveis p/ diagnóstico (v6.2) -->
+<!-- receptor v6.5: SDP mínimo no QR de resposta, Wi-Fi de casa ou Acesso Pessoal, estados ICE/DTLS visíveis; "conectado" só com a conexão fechada, não só pelo ICE -->
 <script defer src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <style>
@@ -812,7 +812,8 @@ function newPc(){
     var s=pc.connectionState;
     if(s==="connecting"){ setStatus("Conectando…","wait");
       hint("connHint","Conectando… se ficar aqui, confira se o tablet leu este QR de resposta (o código aparece no campo embaixo, no tablet)."); }
-    else if(s==="connected"&&!remoteStream) setStatus("Conectado","on");
+    else if(s==="connected"){ if(!remoteStream) setStatus("Conectado","on");
+      hint("connHint","Conectado ao tablet — o áudio entra sozinho."); }
     else if(s==="disconnected"){ setStatus("Conexão instável…","wait");
       hint("connHint","Conexão instável, aguardando voltar… mantenha os dois na mesma Wi-Fi de casa (ou no Acesso Pessoal) e a página aberta."); }
     else if(s==="failed"){ setStatus("Conexão caiu","wait");
@@ -825,7 +826,11 @@ function newPc(){
     var s=pc.iceConnectionState;
     if(s==="checking") hint("connHint","Procurando o tablet na rede… ele já leu o QR de resposta? Sem ler, não conecta.");
     else if(s==="connected"||s==="completed")
-      hint("connHint","Conectado ao tablet — o áudio entra sozinho.");
+      /* v6.5: ICE conectado não é conexão fechada — o
+         DTLS ainda pode estar parado (tablet em
+         "conectando"). Só diz conectado no
+         connectionState. */
+      hint("connHint","Rede achada — fechando a conexão com o tablet…");
   };
   if(window.__diagTimer) clearInterval(window.__diagTimer);
   window.__diagTimer=setInterval(diagLine,2000);
