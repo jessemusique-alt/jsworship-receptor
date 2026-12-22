@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:,">
 <title>JSWORSHIP Receptor iPhone</title>
-<!-- receptor v6.5: SDP mínimo no QR de resposta, Wi-Fi de casa ou Acesso Pessoal, estados ICE/DTLS visíveis; "conectado" só com a conexão fechada, não só pelo ICE -->
+<!-- receptor v6.6: pareamento por código de 4 números (digitar o código do tablet; sinalização cifrada via ntfy, áudio direto na rede local), QR/JSW1. de reserva, estados ICE/DTLS visíveis -->
 <script defer src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <style>
@@ -109,6 +109,13 @@
   .slider input{flex:1;accent-color:var(--neon);height:36px}
   .result video{width:100%;border-radius:14px;background:#000;display:block;margin-bottom:12px}
   .foot{font-size:12.5px;color:#5f7fa8;text-align:center;line-height:1.5;padding:2px 10px 8px}
+  .pairbox{text-align:center;margin-bottom:14px}
+  .pairbox label{display:block;font-size:14px;font-weight:700;color:var(--dim);margin-bottom:8px}
+  #pairCode{width:190px;text-align:center;font-size:42px;font-weight:800;letter-spacing:.22em;
+    padding:10px 6px 10px 14px;border-radius:16px;border:2px solid var(--neon);
+    background:#04102a;color:var(--txt);outline:none}
+  #btnPair{width:100%;margin-top:10px}
+  .reserve{font-size:13px;font-weight:700;color:var(--dim);margin:16px 0 8px}
 </style>
 </head>
 <body>
@@ -122,7 +129,7 @@
     <div class="steps">
       <div class="step" id="s1"><b>1</b>Mesma Wi-Fi ou Acesso Pessoal</div>
       <div class="step" id="s2"><b>2</b>Abrir a câmera</div>
-      <div class="step" id="s3"><b>3</b>Conectar o código</div>
+      <div class="step" id="s3"><b>3</b>Digitar o código</div>
       <div class="step" id="s4"><b>4</b>Filmar</div>
     </div>
 
@@ -182,6 +189,14 @@
   <div class="col">
     <div class="card">
       <h2>Conectar <span>ao tablet</span></h2>
+      <div class="pairbox">
+        <label for="pairCode">Código do tablet</label>
+        <input id="pairCode" inputmode="numeric" autocomplete="one-time-code"
+          maxlength="4" placeholder="0000">
+        <button class="primary" id="btnPair">Conectar</button>
+        <p class="hint" id="pairHint">No tablet: ⏺ › Áudio Wi-Fi › Habilitar › iPhone (Safari) — o código aparece grande na tela dele.</p>
+      </div>
+      <p class="reserve">Reserva: QR/código</p>
       <div class="seg">
         <button id="modeAnswer" class="sel">Ler do tablet</button>
         <button id="modeOffer">Gerar oferta</button>
@@ -230,12 +245,12 @@
       <p class="hint" style="margin-top:0">
         1. Deixe tablet e iPhone na mesma Wi-Fi de casa (ou ligue o Acesso Pessoal e conecte o tablet nele).<br>
         2. Abra esta página direto no Safari (segure o dedo no link › Abrir no Safari — dentro de outro app a câmera fica bloqueada mesmo com permissão), toque em Abrir câmera e permita o acesso.<br>
-        3. Toque em Ler QR e enquadre o código do tablet inteiro no quadro (se não ler, use Ler QR por foto ou cole o código) e mostre a resposta.<br>
+        3. Digite o código de 4 números que aparece no tablet e toque em Conectar — eles se acham sozinhos. (Reserva: Ler QR.)<br>
         4. Aperte Gravar e toque no tablet.<br>
         Mantenha a tela ligada nos dois aparelhos.
       </p>
     </div>
-    <p class="foot">Protótipo — sem instalar nada no iPhone.<br>Áudio direto pela rede local, sem servidor.</p>
+    <p class="foot">Protótipo — sem instalar nada no iPhone.<br>Áudio direto pela rede local; só o pareamento usa internet.</p>
   </div>
 </div>
 <input type="file" id="qrFile" accept="image/*" class="hidden">
@@ -855,6 +870,136 @@ function waitIce(p){
     setTimeout(finish,3500);
   });
 }
+
+/* ---------- pareamento por código de 4 números (v6.6) ----------
+   O tablet mostra o código; aqui é só digitar. A troca da
+   sinalização vai cifrada (AES-GCM, chave derivada do
+   código) por um canal público de mensagens (ntfy.sh),
+   porque esta página HTTPS não alcança o tablet na rede
+   local. O áudio continua direto pela rede local. */
+function sha256Bytes(text){
+  return crypto.subtle.digest("SHA-256",new TextEncoder().encode(text))
+    .then(function(h){return new Uint8Array(h);});
+}
+function hexOf(bytes,n){
+  var out=""; for(var i=0;i<bytes.length&&out.length<n;i++)
+    out+=("0"+bytes[i].toString(16)).slice(-2);
+  return out.slice(0,n);
+}
+function pairTopics(code){
+  return sha256Bytes("jsworship-pair-v1:"+code).then(function(h){
+    var base="jsw-"+hexOf(h,24);
+    return {offer:base+"-o",answer:base+"-a"};
+  });
+}
+function pairKey(code){
+  return sha256Bytes("jsworship-key-v1:"+code).then(function(h){
+    return crypto.subtle.importKey("raw",h,{name:"AES-GCM"},false,
+      ["encrypt","decrypt"]);
+  });
+}
+function pairEncrypt(code,session,jswCode){
+  return pairKey(code).then(function(key){
+    var iv=crypto.getRandomValues(new Uint8Array(12));
+    var plain=new TextEncoder().encode(
+      session+"|"+Math.floor(Date.now()/1000)+"|"+jswCode);
+    return crypto.subtle.encrypt({name:"AES-GCM",iv:iv},key,plain)
+      .then(function(ct){
+        var all=new Uint8Array(12+ct.byteLength);
+        all.set(iv,0); all.set(new Uint8Array(ct),12);
+        return b64url(all);
+      });
+  });
+}
+function pairDecrypt(code,payload){
+  return pairKey(code).then(function(key){
+    var all=unb64url(payload.trim());
+    if(all.length<28) throw new Error("curto");
+    return crypto.subtle.decrypt(
+      {name:"AES-GCM",iv:all.slice(0,12)},key,all.slice(12));
+  }).then(function(plain){
+    var parts=new TextDecoder().decode(plain).split("|");
+    if(parts.length<3) throw new Error("formato");
+    return {session:parts[0],ts:+parts[1],
+      code:parts.slice(2).join("|")};
+  });
+}
+function pairFetchOffer(topic,code){
+  return fetch("https://ntfy.sh/"+topic+"/json?poll=1&since=10m")
+    .then(function(r){ if(!r.ok) throw new Error("http"); return r.text(); })
+    .then(function(text){
+      var lines=text.split("\n").filter(function(l){return l.trim();});
+      var chain=Promise.resolve(null);
+      lines.forEach(function(line){
+        chain=chain.then(function(best){
+          var msg;
+          try{ msg=JSON.parse(line).message; }catch(e){ return best; }
+          if(!msg) return best;
+          return pairDecrypt(code,msg).then(function(offer){
+            if(Date.now()/1000-offer.ts>600) return best;
+            if(!best||offer.ts>=best.ts) return offer;
+            return best;
+          }).catch(function(){ return best; });
+        });
+      });
+      return chain;
+    });
+}
+$("btnPair").addEventListener("click",function(){
+  unlockAudio();
+  var code=($("pairCode").value||"").replace(/\D/g,"");
+  if(code.length!==4){
+    hint("pairHint","Digite os 4 números que aparecem no tablet.",true);
+    return;
+  }
+  var btn=this; btn.disabled=true;
+  setStatus("Procurando o tablet…","wait");
+  hint("pairHint","Procurando o tablet com o código "+code+"…");
+  pairTopics(code).then(function(topics){
+    var deadline=Date.now()+60000;
+    function attempt(){
+      return pairFetchOffer(topics.offer,code).then(function(offer){
+        if(offer) return {topics:topics,offer:offer};
+        if(Date.now()>deadline) throw new Error("nao-achou");
+        return new Promise(function(res){setTimeout(res,2000);})
+          .then(attempt);
+      });
+    }
+    return attempt();
+  }).then(function(found){
+    return decodeDesc(found.offer.code,"offer").then(function(desc){
+      if(desc.type!=="offer") throw new Error("tipo");
+      var p=newPc(); setStatus("Conectando…","wait");
+      return p.setRemoteDescription(desc)
+        .then(function(){return p.createAnswer();})
+        .then(function(ans){return p.setLocalDescription(ans);})
+        .then(function(){return waitIce(p);})
+        .then(function(){return encodeDesc(p.localDescription);})
+        .then(function(answerCode){
+          $("answerOut").value=answerCode;
+          return pairEncrypt(code,found.offer.session,answerCode);
+        })
+        .then(function(payload){
+          return fetch("https://ntfy.sh/"+found.topics.answer,
+            {method:"POST",body:payload});
+        })
+        .then(function(){
+          hint("pairHint","Código certo — conectando ao tablet…");
+          $("btnDrop").classList.remove("hidden");
+        });
+    });
+  }).catch(function(err){
+    var msg=(err&&err.message==="nao-achou")?
+      "Não achei o tablet com esse código. Confira os números, se o Áudio Wi-Fi está habilitado no modo iPhone (Safari) e se os dois têm internet p/ parear — ou use o QR de reserva abaixo.":
+      "Não deu para parear agora. Confira a internet dos dois e tente de novo — ou use o QR de reserva abaixo.";
+    hint("pairHint",msg,true);
+    setStatus("Desconectado","");
+  }).then(function(){ btn.disabled=false; });
+});
+$("pairCode").addEventListener("input",function(){
+  this.value=this.value.replace(/\D/g,"").slice(0,4);
+});
+
 $("btnAnswer").addEventListener("click",function(){
   unlockAudio();
   decodeDesc($("offerIn").value,"offer").then(function(desc){
