@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:,">
 <title>JSWORSHIP Receptor iPhone</title>
-<!-- receptor v6.6: pareamento por código de 4 números (digitar o código do tablet; sinalização cifrada via ntfy, áudio direto na rede local), QR/JSW1. de reserva, estados ICE/DTLS visíveis -->
+<!-- receptor v6.7: pareamento por código de 4 números com retentativa automática (página recria a conexão e posta resposta nova no mesmo código), espera de candidato ICE, sinalização cifrada via ntfy, áudio direto na rede local, QR/JSW1. de reserva, estados ICE/DTLS visíveis -->
 <script defer src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <style>
@@ -265,6 +265,7 @@ var pc=null, remoteStream=null, audioCtx=null, analyser=null, monitorGain=null, 
 var pcmRate=48000, pcmNextTime=0, pcmStarted=false;
 var recorder=null, chunks=[], recStart=0, recTimer=null, recMime="", lastBlob=null, lastUrl=null, lastName="";
 var scanning=false, scanTarget=null, wakeLock=null, pendingScan=null, photoTarget=null;
+var pairState=null, remoteAudioEl=null; /* v6.7: retentativa do pareamento */
 
 function setStatus(t,kind){ statusEl.textContent=t; dot.className="dot"+(kind?" "+kind:""); }
 function mark(id,on){ $(id).classList.toggle("done",!!on); }
@@ -550,6 +551,13 @@ function compactSdp(sdp){
     }
   });
   if(!opusPt||!candidates.length) return sdp;
+  /* v6.7: endereço real antes de nome .local (o tablet
+     pode não resolver .local na Wi-Fi de casa). */
+  candidates.sort(function(a,b){
+    var am=a.split(/\s+/)[4].indexOf(".local")>-1?1:0;
+    var bm=b.split(/\s+/)[4].indexOf(".local")>-1?1:0;
+    return am-bm;
+  });
   candidates=candidates.slice(0,2);
   return kept.concat(candidates).concat(["a=end-of-candidates"]).join("\r\n")+"\r\n";
 }
@@ -811,6 +819,23 @@ function newPc(){
   pc.ontrack=function(ev){
     remoteStream=ev.streams[0]||new MediaStream([ev.track]);
     unlockAudio();
+    /* v6.7: no Safari, trilha remota WebRTC só pelo Web
+       Audio pode ficar muda se o stream não estiver
+       ligado a um elemento de mídia. Elemento mudo
+       destrava o analyser/gravação; o monitor continua
+       sendo o controle de volume. */
+    try{
+      if(!remoteAudioEl){
+        remoteAudioEl=document.createElement("audio");
+        remoteAudioEl.autoplay=true;
+        remoteAudioEl.muted=true;
+        remoteAudioEl.setAttribute("playsinline","");
+        document.body.appendChild(remoteAudioEl);
+      }
+      remoteAudioEl.srcObject=remoteStream;
+      var played=remoteAudioEl.play();
+      if(played&&played.catch) played.catch(function(){});
+    }catch(e){}
     if(srcNode){try{srcNode.disconnect();}catch(e){}}
     if(audioCtx){
       srcNode=audioCtx.createMediaStreamSource(remoteStream);
@@ -828,11 +853,19 @@ function newPc(){
     if(s==="connecting"){ setStatus("Conectando…","wait");
       hint("connHint","Conectando… se ficar aqui, confira se o tablet leu este QR de resposta (o código aparece no campo embaixo, no tablet)."); }
     else if(s==="connected"){ if(!remoteStream) setStatus("Conectado","on");
+      if(pairState) pairState.attempt=0;
       hint("connHint","Conectado ao tablet — o áudio entra sozinho."); }
     else if(s==="disconnected"){ setStatus("Conexão instável…","wait");
       hint("connHint","Conexão instável, aguardando voltar… mantenha os dois na mesma Wi-Fi de casa (ou no Acesso Pessoal) e a página aberta."); }
     else if(s==="failed"){ setStatus("Conexão caiu","wait");
-      hint("connHint","Não conectou. Confira: 1) tablet e iPhone na mesma Wi-Fi de casa (ou tablet no Acesso Pessoal); 2) o tablet leu o QR de resposta desta página; 3) gere um código novo nos dois e troque os QR de novo.",true); }
+      /* v6.7: retentativa automática no mesmo código —
+         recria a conexão e posta resposta nova; o tablet
+         continua ouvindo o pareamento até conectar. */
+      if(pairState&&pairState.attempt<3){
+        hint("connHint","Caiu — tentando de novo sozinho ("+(pairState.attempt+1)+" de 3)…",true);
+        schedulePairRetry();
+      }else
+        hint("connHint","Não conectou. Confira: 1) tablet e iPhone na mesma Wi-Fi de casa (ou tablet no Acesso Pessoal, sem isolamento do roteador); 2) o código de 4 números é o que está na tela do tablet agora; 3) toque Conectar de novo ou gere um código novo no tablet.",true); }
     else if(s==="closed") setStatus("Desconectado","");
   };
   pc.oniceconnectionstatechange=function(){
@@ -860,14 +893,26 @@ function dropPc(){
   $("meterbar").style.width="0%";
 }
 function waitIce(p){
+  /* v6.7: espera até 10 s, mas resolve assim que houver
+     candidato host no SDP local. Antes, 3,5 s fixos
+     geravam resposta sem candidato em coleta lenta
+     (mDNS) e o tablet recusava a resposta. */
   return new Promise(function(res){
-    if(p.iceGatheringState==="complete") return res();
     var done=false;
     var finish=function(){if(!done){done=true;res();}};
+    var hasCandidate=function(){
+      return p.localDescription&&
+        /a=candidate:[^\r\n]* typ host/.test(p.localDescription.sdp);
+    };
+    if(p.iceGatheringState==="complete"||hasCandidate())
+      return finish();
     p.addEventListener("icegatheringstatechange",function(){
       if(p.iceGatheringState==="complete")finish();
     });
-    setTimeout(finish,3500);
+    p.addEventListener("icecandidate",function(){
+      if(hasCandidate())finish();
+    });
+    setTimeout(finish,10000);
   });
 }
 
@@ -936,7 +981,7 @@ function pairFetchOffer(topic,code){
           try{ msg=JSON.parse(line).message; }catch(e){ return best; }
           if(!msg) return best;
           return pairDecrypt(code,msg).then(function(offer){
-            if(Date.now()/1000-offer.ts>600) return best;
+            if(Math.abs(Date.now()/1000-offer.ts)>3600) return best; /* relógios podem divergir; sessão protege */
             if(!best||offer.ts>=best.ts) return offer;
             return best;
           }).catch(function(){ return best; });
@@ -945,21 +990,38 @@ function pairFetchOffer(topic,code){
       return chain;
     });
 }
-$("btnPair").addEventListener("click",function(){
-  unlockAudio();
-  var code=($("pairCode").value||"").replace(/\D/g,"");
-  if(code.length!==4){
-    hint("pairHint","Digite os 4 números que aparecem no tablet.",true);
-    return;
-  }
-  var btn=this; btn.disabled=true;
-  setStatus("Procurando o tablet…","wait");
-  hint("pairHint","Procurando o tablet com o código "+code+"…");
+/* v6.7: pareamento com retentativa automática. Se a
+   conexão cair ou ficar "conectando" por 25 s, a página
+   recria o PeerConnection e posta uma resposta NOVA no
+   mesmo código/sessão (até 3 vezes); o tablet continua
+   ouvindo o pareamento até conectar e reinicia o DTLS
+   mantendo a oferta. Erro de rede na busca da oferta
+   também tenta de novo até o prazo, em vez de desistir
+   no primeiro soluço. */
+function schedulePairRetry(){
+  if(!pairState||pairState.retryTimer) return;
+  pairState.retryTimer=setTimeout(function(){
+    if(!pairState) return;
+    pairState.retryTimer=null;
+    startPairing(pairState.code,pairState.attempt+1);
+  },2000);
+}
+function startPairing(code,attemptNo){
+  var btn=$("btnPair"); btn.disabled=true;
+  pairState={code:code,attempt:attemptNo,retryTimer:null};
+  setStatus(attemptNo>0?"Tentando de novo…":"Procurando o tablet…","wait");
+  hint("pairHint",(attemptNo>0?"Tentativa "+(attemptNo+1)+" de 3 — ":"")+
+    "procurando o tablet com o código "+code+"…");
   pairTopics(code).then(function(topics){
     var deadline=Date.now()+60000;
     function attempt(){
       return pairFetchOffer(topics.offer,code).then(function(offer){
         if(offer) return {topics:topics,offer:offer};
+        if(Date.now()>deadline) throw new Error("nao-achou");
+        return new Promise(function(res){setTimeout(res,2000);})
+          .then(attempt);
+      }).catch(function(err){
+        if(err&&err.message==="nao-achou") throw err;
         if(Date.now()>deadline) throw new Error("nao-achou");
         return new Promise(function(res){setTimeout(res,2000);})
           .then(attempt);
@@ -981,11 +1043,22 @@ $("btnPair").addEventListener("click",function(){
         })
         .then(function(payload){
           return fetch("https://ntfy.sh/"+found.topics.answer,
-            {method:"POST",body:payload});
+            {method:"POST",body:payload}).then(function(r){
+              if(!r.ok) throw new Error("http-resposta");
+            });
         })
         .then(function(){
           hint("pairHint","Código certo — conectando ao tablet…");
           $("btnDrop").classList.remove("hidden");
+          /* preso em "conectando" por 25 s = tenta de novo */
+          setTimeout(function(){
+            if(pairState&&pairState.code===code&&pc===p&&
+               pc.connectionState!=="connected"&&
+               pairState.attempt<3){
+              hint("pairHint","Demorou — tentando de novo sozinho…",true);
+              schedulePairRetry();
+            }
+          },25000);
         });
     });
   }).catch(function(err){
@@ -994,7 +1067,17 @@ $("btnPair").addEventListener("click",function(){
       "Não deu para parear agora. Confira a internet dos dois e tente de novo — ou use o QR de reserva abaixo.";
     hint("pairHint",msg,true);
     setStatus("Desconectado","");
+    pairState=null;
   }).then(function(){ btn.disabled=false; });
+}
+$("btnPair").addEventListener("click",function(){
+  unlockAudio();
+  var code=($("pairCode").value||"").replace(/\D/g,"");
+  if(code.length!==4){
+    hint("pairHint","Digite os 4 números que aparecem no tablet.",true);
+    return;
+  }
+  startPairing(code,0);
 });
 $("pairCode").addEventListener("input",function(){
   this.value=this.value.replace(/\D/g,"").slice(0,4);
@@ -1059,6 +1142,7 @@ $("btnConnectOffer").addEventListener("click",function(){
   });
 });
 $("btnDrop").addEventListener("click",function(){
+  pairState=null;
   dropPc(); setStatus("Desconectado",""); mark("s3",false);
   $("btnDrop").classList.add("hidden");
   $("answerQrBox").classList.remove("show"); $("offerQrBox").classList.remove("show");
