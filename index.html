@@ -217,7 +217,7 @@
         <div class="row" style="margin-top:10px"><button id="btnPhoto2">📷 Ler QR por foto</button></div>
       </div>
 
-      <p class="hint" id="connHint">No tablet: JSWORSHIP › ⏺ › Enviar áudio › WebRTC. Tablet conectado no Acesso Pessoal do iPhone.</p>
+      <p class="hint" id="connHint">No tablet: JSWORSHIP › ⏺ › Áudio Wi-Fi › Habilitar Áudio Wi-Fi › iPhone (Safari). Tablet conectado no Acesso Pessoal do iPhone.</p>
       <div class="row" style="margin-top:12px">
         <button id="btnDrop" class="hidden">Desconectar</button>
       </div>
@@ -795,7 +795,7 @@ $("btnAnswer").addEventListener("click",function(){
       });
   }).catch(function(err){
     var msg=(err&&err.message==="tipo-resposta")?
-      "Esse código é uma resposta, não a oferta do tablet. No tablet, gere o QR de novo (Enviar áudio › WebRTC) e leia esse.":
+      "Esse código é uma resposta, não a oferta do tablet. No tablet, gere o QR de novo (Áudio Wi-Fi › iPhone (Safari)) e leia esse.":
       (err&&err.message==="vazio")?
       "Nenhum código ainda. Toque em Ler QR e enquadre o código do tablet.":
       "Código não reconhecido. Gere um QR novo no tablet, leia de novo ou cole o código inteiro.";
